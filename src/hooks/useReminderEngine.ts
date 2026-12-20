@@ -15,6 +15,7 @@ interface UseReminderEngineProps {
   recurringRules: RecurringRule[];
   tabs: TaskTab[];
   preferences: ReminderPreferences;
+  accountUid: string | null;
   onDismissTaskReminder: (taskId: string) => void;
   onCompleteTask: (taskId: string) => void;
   onSnoozeTask: (taskId: string, untilIso: string) => void;
@@ -41,6 +42,7 @@ export function useReminderEngine({
   recurringRules,
   tabs,
   preferences,
+  accountUid,
   onDismissTaskReminder,
   onCompleteTask,
   onSnoozeTask,
@@ -51,6 +53,21 @@ export function useReminderEngine({
   const [activeAlert, setActiveAlert] = useState<ActiveAlert | null>(null);
   const [audioUnlocked, setAudioUnlocked] = useState<boolean>(false);
   const firedKeysRef = useRef<Set<string>>(new Set());
+  const pendingTimeoutsRef = useRef<Set<number>>(new Set());
+  const pendingSnoozeKeysRef = useRef<Set<string>>(new Set());
+  const reminderGenerationRef = useRef(0);
+  const accountUidRef = useRef(accountUid);
+  const enabledRef = useRef(enabled);
+  accountUidRef.current = accountUid;
+  enabledRef.current = enabled;
+
+  const clearPendingTimeouts = useCallback(() => {
+    for (const timeoutId of pendingTimeoutsRef.current) {
+      window.clearTimeout(timeoutId);
+    }
+    pendingTimeoutsRef.current.clear();
+    pendingSnoozeKeysRef.current.clear();
+  }, []);
 
   // Unlock Web Audio on first user interaction anywhere in the app
   useEffect(() => {
@@ -68,6 +85,7 @@ export function useReminderEngine({
 
   const triggerAlert = useCallback(
     (alert: ActiveAlert) => {
+      if (!enabledRef.current || !accountUidRef.current) return;
       setActiveAlert(alert);
 
       alarmEngine.startContinuous({
@@ -99,13 +117,24 @@ export function useReminderEngine({
   // Stop continuous audio/vibration on unmount
   useEffect(() => {
     return () => {
+      clearPendingTimeouts();
       alarmEngine.stop();
     };
-  }, []);
+  }, [clearPendingTimeouts]);
+
+  useEffect(() => {
+    reminderGenerationRef.current += 1;
+    clearPendingTimeouts();
+    firedKeysRef.current.clear();
+    setActiveAlert(null);
+    alarmEngine.stop();
+  }, [accountUid, clearPendingTimeouts]);
 
   // Poll every 1 second to catch scheduled tasks & recurring reminders
   useEffect(() => {
     if (!enabled) {
+      clearPendingTimeouts();
+      firedKeysRef.current.clear();
       alarmEngine.stop();
       setActiveAlert(null);
       return;
@@ -196,7 +225,16 @@ export function useReminderEngine({
     checkDueReminders();
     const interval = window.setInterval(checkDueReminders, 1000);
     return () => window.clearInterval(interval);
-  }, [activeAlert, enabled, tasks, recurringRules, tabs, preferences, triggerAlert]);
+  }, [
+    activeAlert,
+    clearPendingTimeouts,
+    enabled,
+    tasks,
+    recurringRules,
+    tabs,
+    preferences,
+    triggerAlert,
+  ]);
 
   const acknowledgeAlert = useCallback(() => {
     if (!activeAlert) return;
@@ -236,13 +274,31 @@ export function useReminderEngine({
       } else if (activeAlert.sourceType === 'recurring') {
         // Re-fire after snooze via temporary timer
         const snapshot = { ...activeAlert };
-        window.setTimeout(() => {
+        const snoozeKey = snapshot.alertId;
+        if (pendingSnoozeKeysRef.current.has(snoozeKey)) {
+          setActiveAlert(null);
+          return;
+        }
+        pendingSnoozeKeysRef.current.add(snoozeKey);
+        const generation = reminderGenerationRef.current;
+        const scheduledAccountUid = accountUidRef.current;
+        const timeoutId = window.setTimeout(() => {
+          pendingTimeoutsRef.current.delete(timeoutId);
+          pendingSnoozeKeysRef.current.delete(snoozeKey);
+          if (
+            generation !== reminderGenerationRef.current ||
+            !enabledRef.current ||
+            accountUidRef.current !== scheduledAccountUid
+          ) {
+            return;
+          }
           triggerAlert({
             ...snapshot,
             alertId: `${snapshot.alertId}:snooze:${Date.now()}`,
             triggeredAt: new Date().toISOString(),
           });
         }, mins * 60 * 1000);
+        pendingTimeoutsRef.current.add(timeoutId);
       }
       setActiveAlert(null);
     },

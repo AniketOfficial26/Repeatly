@@ -35,6 +35,34 @@ import { getTodayKey } from './utils/dateUtils';
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const MIGRATION_OWNER_KEY = 'repeatly_migration_owner_v1';
 
+interface WorkspaceData {
+  user?: {
+    themeSettings?: ThemeSettings | null;
+    reminderPrefs?: ReminderPreferences | null;
+  };
+  tabs: TaskTab[];
+  tasks: Task[];
+  trashTasks: Task[];
+  recurringRules: RecurringRule[];
+}
+
+class ApiRequestError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number
+  ) {
+    super(message);
+    this.name = 'ApiRequestError';
+  }
+}
+
+class ApiAuthenticationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ApiAuthenticationError';
+  }
+}
+
 function filterNotExpiredTrash(items: Task[]): Task[] {
   const cutoff = Date.now() - THIRTY_DAYS_MS;
   return items.filter((item) => {
@@ -77,6 +105,8 @@ export default function App() {
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [operationError, setOperationError] = useState<string | null>(null);
 
   const [activeSection, setActiveSection] = useState<NavSection>('tasks');
   const [selectedTabId, setSelectedTabId] = useState<string>('all');
@@ -98,8 +128,38 @@ export default function App() {
   const signingOutRef = useRef(false);
   const authUserRef = useRef<User | null>(authUser);
   authUserRef.current = authUser;
+  const authSessionGenerationRef = useRef(0);
+  const tasksRef = useRef(tasks);
+  const trashTasksRef = useRef(trashTasks);
+  const recurringRulesRef = useRef(recurringRules);
+  const tabsRef = useRef(tabs);
+  const themeSettingsRef = useRef(themeSettings);
+  const reminderPrefsRef = useRef(reminderPrefs);
+  tasksRef.current = tasks;
+  trashTasksRef.current = trashTasks;
+  recurringRulesRef.current = recurringRules;
+  tabsRef.current = tabs;
+  themeSettingsRef.current = themeSettings;
+  reminderPrefsRef.current = reminderPrefs;
+  const bootstrapPromiseRef = useRef<{
+    uid: string;
+    promise: Promise<WorkspaceData | null>;
+  } | null>(null);
+  const pendingMutationsRef = useRef<Map<string, Promise<unknown>>>(new Map());
+  const activeMutationCountRef = useRef(0);
+  const mutationIdleResolversRef = useRef<Array<() => void>>([]);
+  const workspaceRecoveryRef = useRef<{
+    generation: number;
+    promise: Promise<void>;
+  } | null>(null);
 
   const clearPrivateState = useCallback(() => {
+    tasksRef.current = [];
+    trashTasksRef.current = [];
+    recurringRulesRef.current = [];
+    tabsRef.current = DEFAULT_TABS;
+    themeSettingsRef.current = DEFAULT_THEME_SETTINGS;
+    reminderPrefsRef.current = DEFAULT_REMINDER_PREFERENCES;
     setTasks([]);
     setTrashTasks([]);
     setRecurringRules([]);
@@ -118,25 +178,283 @@ export default function App() {
   }, [setReminderPrefs, setRecurringRules, setTabs, setTasks, setThemeSettings, setTrashTasks]);
 
   const apiFetch = useCallback(
-    async (url: string, options: RequestInit = {}, explicitUser?: User | null) => {
+    async <T = unknown>(
+      url: string,
+      options: RequestInit = {},
+      explicitUser?: User | null
+    ): Promise<T | null> => {
       const targetUser = explicitUser ?? authUserRef.current;
       if (!targetUser) return null;
-      const token = await targetUser.getIdToken();
-      const res = await fetch(url, {
-        ...options,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-          ...(options.headers || {}),
-        },
-      });
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        throw new Error(errBody.error || `Request failed (${res.status})`);
+      const requestSessionGeneration = authSessionGenerationRef.current;
+      const isActiveSession = () =>
+        authSessionGenerationRef.current === requestSessionGeneration &&
+        auth.currentUser?.uid === targetUser.uid;
+      const request = async (forceRefresh: boolean) => {
+        let token: string;
+        try {
+          token = await targetUser.getIdToken(forceRefresh);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : 'Unable to authenticate the request.';
+          throw new ApiAuthenticationError(message);
+        }
+        const res = await fetch(url, {
+          ...options,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+            ...(options.headers || {}),
+          },
+        });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new ApiRequestError(
+            errBody.error || `Request failed (${res.status})`,
+            res.status
+          );
+        }
+        return (await res.json()) as T;
+      };
+
+      try {
+        return await request(false);
+      } catch (error) {
+        const shouldRefreshToken =
+          error instanceof ApiAuthenticationError ||
+          (error instanceof ApiRequestError && error.status === 401);
+        if (!shouldRefreshToken) {
+          throw error;
+        }
+
+        try {
+          return await request(true);
+        } catch (retryError) {
+          if (
+            (retryError instanceof ApiRequestError && retryError.status === 401) ||
+            retryError instanceof ApiAuthenticationError
+          ) {
+            if (isActiveSession()) {
+              setAuthError('Your session expired. Please sign in again.');
+              if (!signingOutRef.current) {
+                signingOutRef.current = true;
+                pendingLocalSnapshotRef.current = null;
+                void signOut(auth).catch((signOutError) => {
+                  console.error('Failed to sign out expired session:', signOutError);
+                });
+              }
+            }
+          }
+          throw retryError;
+        }
       }
-      return res.json();
     },
     []
+  );
+
+  const applyWorkspaceData = useCallback(
+    (data: WorkspaceData) => {
+      if (Array.isArray(data.tabs) && data.tabs.length > 0) {
+        tabsRef.current = data.tabs;
+        setTabs(data.tabs);
+      }
+      tasksRef.current = data.tasks ?? [];
+      trashTasksRef.current = data.trashTasks ?? [];
+      recurringRulesRef.current = data.recurringRules ?? [];
+      setTasks(tasksRef.current);
+      setTrashTasks(trashTasksRef.current);
+      setRecurringRules(recurringRulesRef.current);
+      if (data.user?.themeSettings) {
+        themeSettingsRef.current = data.user.themeSettings;
+        setThemeSettings(data.user.themeSettings);
+      }
+      if (data.user?.reminderPrefs) {
+        reminderPrefsRef.current = data.user.reminderPrefs;
+        setReminderPrefs(data.user.reminderPrefs);
+      }
+    },
+    [setRecurringRules, setReminderPrefs, setTabs, setTasks, setThemeSettings, setTrashTasks]
+  );
+
+  const fetchWorkspace = useCallback(
+    (user: User) => {
+      const existing = bootstrapPromiseRef.current;
+      if (existing?.uid === user.uid) return existing.promise;
+
+      const promise = apiFetch<WorkspaceData>('/api/bootstrap', { method: 'GET' }, user).finally(
+        () => {
+          if (bootstrapPromiseRef.current?.promise === promise) {
+            bootstrapPromiseRef.current = null;
+          }
+        }
+      );
+      bootstrapPromiseRef.current = { uid: user.uid, promise };
+      return promise;
+    },
+    [apiFetch]
+  );
+
+  const refreshWorkspace = useCallback(
+    async (
+      user: User | null = authUserRef.current,
+      expectedGeneration: number = authSessionGenerationRef.current
+    ) => {
+      if (
+        !user ||
+        authSessionGenerationRef.current !== expectedGeneration ||
+        auth.currentUser?.uid !== user.uid
+      ) {
+        return;
+      }
+      const data = await fetchWorkspace(user);
+      if (
+        !data ||
+        authSessionGenerationRef.current !== expectedGeneration ||
+        auth.currentUser?.uid !== user.uid
+      ) {
+        return;
+      }
+      applyWorkspaceData(data);
+      setWorkspaceError(null);
+    },
+    [applyWorkspaceData, fetchWorkspace]
+  );
+
+  const waitForMutationIdle = useCallback(() => {
+    if (activeMutationCountRef.current === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      mutationIdleResolversRef.current.push(resolve);
+    });
+  }, []);
+
+  const recoverWorkspace = useCallback(
+    async (
+      expectedGeneration: number = authSessionGenerationRef.current,
+      expectedUid: string | undefined = authUserRef.current?.uid
+    ) => {
+      if (
+        authSessionGenerationRef.current !== expectedGeneration ||
+        !expectedUid ||
+        auth.currentUser?.uid !== expectedUid
+      ) {
+        return;
+      }
+      if (workspaceRecoveryRef.current?.generation === expectedGeneration) {
+        await workspaceRecoveryRef.current.promise;
+        return;
+      }
+
+      let recoveryEntry: { generation: number; promise: Promise<void> } | null = null;
+      const promise = (async () => {
+        await waitForMutationIdle();
+        if (
+          authSessionGenerationRef.current !== expectedGeneration ||
+          auth.currentUser?.uid !== expectedUid
+        ) {
+          return;
+        }
+        await refreshWorkspace(authUserRef.current, expectedGeneration);
+      })();
+      recoveryEntry = { generation: expectedGeneration, promise };
+      workspaceRecoveryRef.current = recoveryEntry;
+      try {
+        await promise;
+      } finally {
+        if (workspaceRecoveryRef.current === recoveryEntry) {
+          workspaceRecoveryRef.current = null;
+        }
+      }
+    },
+    [refreshWorkspace, waitForMutationIdle]
+  );
+
+  const handleMutationFailure = useCallback(
+    async (
+      error: unknown,
+      message: string,
+      expectedGeneration: number,
+      expectedUid: string
+    ) => {
+      if (error instanceof ApiRequestError && error.status === 401) return;
+      if (
+        authSessionGenerationRef.current !== expectedGeneration ||
+        auth.currentUser?.uid !== expectedUid
+      ) {
+        return;
+      }
+      setOperationError(message);
+      try {
+        await recoverWorkspace(expectedGeneration, expectedUid);
+      } catch (refreshError) {
+        if (
+          authSessionGenerationRef.current === expectedGeneration &&
+          auth.currentUser?.uid === expectedUid
+        ) {
+          console.error('Failed to refresh workspace after mutation failure:', refreshError);
+        }
+      }
+    },
+    [recoverWorkspace]
+  );
+
+  const runMutation = useCallback(
+    (
+      key: string,
+      operation: () => Promise<unknown>,
+      message: string
+    ) => {
+      const mutationUid = authUserRef.current?.uid;
+      const mutationGeneration = authSessionGenerationRef.current;
+      const isCurrentSession = () =>
+        Boolean(mutationUid) &&
+        authSessionGenerationRef.current === mutationGeneration &&
+        auth.currentUser?.uid === mutationUid;
+      const previous = pendingMutationsRef.current.get(key) ?? Promise.resolve();
+      const next = previous
+        .catch(() => undefined)
+        .then(() => {
+          const recovery =
+            workspaceRecoveryRef.current?.generation === mutationGeneration
+              ? workspaceRecoveryRef.current.promise
+              : null;
+          if (recovery) {
+            return recovery.then(() => {
+              if (!isCurrentSession()) return;
+              activeMutationCountRef.current += 1;
+              return operation().finally(() => {
+                if (authSessionGenerationRef.current === mutationGeneration) {
+                  activeMutationCountRef.current = Math.max(0, activeMutationCountRef.current - 1);
+                  if (activeMutationCountRef.current === 0) {
+                    const resolvers = mutationIdleResolversRef.current.splice(0);
+                    resolvers.forEach((resolve) => resolve());
+                  }
+                }
+              });
+            });
+          }
+          if (!isCurrentSession()) return;
+          activeMutationCountRef.current += 1;
+          return operation().finally(() => {
+            if (authSessionGenerationRef.current === mutationGeneration) {
+              activeMutationCountRef.current = Math.max(0, activeMutationCountRef.current - 1);
+              if (activeMutationCountRef.current === 0) {
+                const resolvers = mutationIdleResolversRef.current.splice(0);
+                resolvers.forEach((resolve) => resolve());
+              }
+            }
+          });
+        })
+        .catch(async (error) => {
+          if (!isCurrentSession() || !mutationUid) return;
+          await handleMutationFailure(error, message, mutationGeneration, mutationUid);
+        })
+        .finally(() => {
+          if (pendingMutationsRef.current.get(key) === next) {
+            pendingMutationsRef.current.delete(key);
+          }
+        });
+      pendingMutationsRef.current.set(key, next);
+      return next;
+    },
+    [handleMutationFailure]
   );
 
   // Purge expired (>30 days) local trash items on startup
@@ -147,9 +465,18 @@ export default function App() {
   // Listen to Firebase Auth continuous login state
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
+      authSessionGenerationRef.current += 1;
+      const sessionGeneration = authSessionGenerationRef.current;
+      pendingMutationsRef.current.clear();
+      workspaceRecoveryRef.current = null;
+      activeMutationCountRef.current = 0;
+      const idleResolvers = mutationIdleResolversRef.current.splice(0);
+      idleResolvers.forEach((resolve) => resolve());
       setAuthUser(user);
       setAuthLoading(true);
       if (!user) {
+        setWorkspaceError(null);
+        setOperationError(null);
         const hasStoredPrivateState = [
           'repeatly_tasks_v1',
           'repeatly_trash_v1',
@@ -168,6 +495,8 @@ export default function App() {
       }
       const requestUser = user;
       try {
+        setWorkspaceError(null);
+        setOperationError(null);
         const storedMigrationOwner = window.localStorage.getItem(MIGRATION_OWNER_KEY);
         const localSnapshot =
           pendingLocalSnapshotRef.current ??
@@ -176,8 +505,14 @@ export default function App() {
             : null);
         pendingLocalSnapshotRef.current = null;
         clearPrivateState();
-        const data = await apiFetch('/api/bootstrap', { method: 'GET' }, user);
+        const data = await fetchWorkspace(user);
         if (!data) return;
+        if (
+          requestUser.uid !== auth.currentUser?.uid ||
+          authSessionGenerationRef.current !== sessionGeneration
+        ) {
+          return;
+        }
         window.localStorage.setItem(MIGRATION_OWNER_KEY, requestUser.uid);
 
         // If cloud workspace has zero tasks and zero recurring rules, migrate local items once
@@ -189,7 +524,8 @@ export default function App() {
           data.recurringRules.length === 0 &&
           (snap.tasks.length > 0 || snap.recurringRules.length > 0)
         ) {
-          const imported = await apiFetch(
+          if (requestUser.uid !== auth.currentUser?.uid) return;
+          const imported = await apiFetch<WorkspaceData>(
             '/api/import-local',
             {
               method: 'POST',
@@ -204,29 +540,42 @@ export default function App() {
             user
           );
           if (imported) {
-            setTabs(imported.tabs);
-            setTasks(imported.tasks);
-            setTrashTasks(imported.trashTasks);
-            setRecurringRules(imported.recurringRules);
+            if (
+              requestUser.uid !== auth.currentUser?.uid ||
+              authSessionGenerationRef.current !== sessionGeneration
+            ) {
+              return;
+            }
+            applyWorkspaceData(imported);
             return;
           }
         }
 
-        if (requestUser.uid !== auth.currentUser?.uid) return;
-        if (Array.isArray(data.tabs) && data.tabs.length > 0) setTabs(data.tabs);
-        setTasks(data.tasks ?? []);
-        setTrashTasks(data.trashTasks ?? []);
-        setRecurringRules(data.recurringRules ?? []);
-        if (data.user?.themeSettings) setThemeSettings(data.user.themeSettings);
-        if (data.user?.reminderPrefs) setReminderPrefs(data.user.reminderPrefs);
+        if (
+          requestUser.uid !== auth.currentUser?.uid ||
+          authSessionGenerationRef.current !== sessionGeneration
+        ) {
+          return;
+        }
+        applyWorkspaceData(data);
       } catch (err) {
         console.error('Cloud bootstrap error:', err);
+        if (requestUser.uid === auth.currentUser?.uid) {
+          setWorkspaceError(
+            'Your workspace could not be loaded. Check your connection and try again.'
+          );
+        }
       } finally {
         if (requestUser.uid === auth.currentUser?.uid) setAuthLoading(false);
       }
     });
     return () => unsub();
-  }, [apiFetch, clearPrivateState, setRecurringRules, setReminderPrefs, setTabs, setTasks, setThemeSettings, setTrashTasks]);
+  }, [
+    apiFetch,
+    applyWorkspaceData,
+    clearPrivateState,
+    fetchWorkspace,
+  ]);
 
   const handleSignIn = useCallback(async () => {
     setAuthError(null);
@@ -256,21 +605,43 @@ export default function App() {
     }
   }, [clearPrivateState]);
 
+  const retryWorkspaceLoad = useCallback(async () => {
+    if (!authUser) return;
+    setWorkspaceError(null);
+    setAuthLoading(true);
+    try {
+      await refreshWorkspace(authUser);
+    } catch (error) {
+      console.error('Workspace retry failed:', error);
+      setWorkspaceError(
+        'Your workspace could not be loaded. Check your connection and try again.'
+      );
+    } finally {
+      if (auth.currentUser?.uid === authUser.uid) setAuthLoading(false);
+    }
+  }, [authUser, refreshWorkspace]);
+
   // Task Handlers (optimistic local + PostgreSQL sync)
   const syncTask = useCallback(
     (task: Task) => {
       if (!authUser) return;
-      apiFetch('/api/tasks', { method: 'POST', body: JSON.stringify(task) }).catch(console.error);
+      return runMutation(
+        `task:${task.id}`,
+        () => apiFetch('/api/tasks', { method: 'POST', body: JSON.stringify(task) }),
+        'Task changes could not be saved. Your workspace was refreshed.'
+      );
     },
-    [apiFetch, authUser]
+    [apiFetch, authUser, runMutation]
   );
 
   const handleSaveTask = useCallback(
     (saved: Task) => {
-      setTasks((prev) => {
-        const exists = prev.some((t) => t.id === saved.id);
-        return exists ? prev.map((t) => (t.id === saved.id ? saved : t)) : [saved, ...prev];
-      });
+      const exists = tasksRef.current.some((t) => t.id === saved.id);
+      const nextTasks = exists
+        ? tasksRef.current.map((t) => (t.id === saved.id ? saved : t))
+        : [saved, ...tasksRef.current];
+      tasksRef.current = nextTasks;
+      setTasks(nextTasks);
       syncTask(saved);
     },
     [setTasks, syncTask]
@@ -278,7 +649,7 @@ export default function App() {
 
   const handleQuickAddTask = useCallback(
     (title: string, tabId: string, date: string) => {
-      const nextOrder = tasks.reduce((min, t) => Math.min(min, t.order), 0) - 1;
+      const nextOrder = tasksRef.current.reduce((min, t) => Math.min(min, t.order), 0) - 1;
       const newTask: Task = {
         id: `task-${Date.now()}`,
         title,
@@ -289,45 +660,46 @@ export default function App() {
         reminderEnabled: false,
         createdAt: new Date().toISOString(),
       };
-      setTasks((prev) => [newTask, ...prev]);
+      const nextTasks = [newTask, ...tasksRef.current];
+      tasksRef.current = nextTasks;
+      setTasks(nextTasks);
       syncTask(newTask);
     },
-    [setTasks, syncTask, tasks]
+    [setTasks, syncTask]
   );
 
   const handleToggleTaskComplete = useCallback(
     (taskId: string) => {
-      setTasks((prev) =>
-        prev.map((t) => {
-          if (t.id !== taskId) return t;
-          const updated: Task = {
-            ...t,
-            completed: !t.completed,
-            completedAt: !t.completed ? new Date().toISOString() : undefined,
-          };
-          syncTask(updated);
-          return updated;
-        })
-      );
+      const target = tasksRef.current.find((t) => t.id === taskId);
+      if (!target) return;
+      const updated: Task = {
+        ...target,
+        completed: !target.completed,
+        completedAt: !target.completed ? new Date().toISOString() : undefined,
+      };
+      const nextTasks = tasksRef.current.map((t) => (t.id === taskId ? updated : t));
+      tasksRef.current = nextTasks;
+      setTasks(nextTasks);
+      syncTask(updated);
     },
     [setTasks, syncTask]
   );
 
   const handleCompleteTaskStrict = useCallback(
     (taskId: string) => {
-      setTasks((prev) =>
-        prev.map((t) => {
-          if (t.id !== taskId) return t;
-          const updated: Task = {
-            ...t,
-            completed: true,
-            completedAt: new Date().toISOString(),
-            reminderDismissedAt: new Date().toISOString(),
-          };
-          syncTask(updated);
-          return updated;
-        })
-      );
+      const target = tasksRef.current.find((t) => t.id === taskId);
+      if (!target) return;
+      const completedAt = new Date().toISOString();
+      const updated: Task = {
+        ...target,
+        completed: true,
+        completedAt,
+        reminderDismissedAt: completedAt,
+      };
+      const nextTasks = tasksRef.current.map((t) => (t.id === taskId ? updated : t));
+      tasksRef.current = nextTasks;
+      setTasks(nextTasks);
+      syncTask(updated);
     },
     [setTasks, syncTask]
   );
@@ -336,96 +708,118 @@ export default function App() {
   const handleDeleteTask = useCallback(
     (taskId: string) => {
       const deletedAt = new Date().toISOString();
-      setTasks((prev) => {
-        const target = prev.find((t) => t.id === taskId);
-        if (target) {
-          setTrashTasks((tPrev) => [{ ...target, deletedAt }, ...tPrev]);
-        }
-        return prev.filter((t) => t.id !== taskId);
-      });
+      const target = tasksRef.current.find((t) => t.id === taskId);
+      if (target) {
+        const nextTrash = [{ ...target, deletedAt }, ...trashTasksRef.current];
+        trashTasksRef.current = nextTrash;
+        setTrashTasks(nextTrash);
+      }
+      const nextTasks = tasksRef.current.filter((t) => t.id !== taskId);
+      tasksRef.current = nextTasks;
+      setTasks(nextTasks);
       if (authUser) {
-        apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' }).catch(
-          console.error
+        return runMutation(
+          `task:${taskId}`,
+          () => apiFetch(`/api/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' }),
+          'The task could not be moved to trash. Your workspace was refreshed.'
         );
       }
+      return undefined;
     },
-    [apiFetch, authUser, setTasks, setTrashTasks]
+    [apiFetch, authUser, runMutation, setTasks, setTrashTasks]
   );
 
   const handleRestoreTask = useCallback(
     (taskId: string) => {
-      setTrashTasks((prev) => {
-        const target = prev.find((t) => t.id === taskId);
-        if (target) {
-          const restored: Task = { ...target, deletedAt: undefined };
-          setTasks((tPrev) => [restored, ...tPrev]);
-        }
-        return prev.filter((t) => t.id !== taskId);
-      });
+      const target = trashTasksRef.current.find((t) => t.id === taskId);
+      if (target) {
+        const restored: Task = { ...target, deletedAt: undefined };
+        const nextTasks = [restored, ...tasksRef.current];
+        tasksRef.current = nextTasks;
+        setTasks(nextTasks);
+      }
+      const nextTrash = trashTasksRef.current.filter((t) => t.id !== taskId);
+      trashTasksRef.current = nextTrash;
+      setTrashTasks(nextTrash);
       if (authUser) {
-        apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/restore`, { method: 'POST' }).catch(
-          console.error
+        return runMutation(
+          `task:${taskId}`,
+          () => apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/restore`, { method: 'POST' }),
+          'The task could not be restored. Your workspace was refreshed.'
         );
       }
+      return undefined;
     },
-    [apiFetch, authUser, setTasks, setTrashTasks]
+    [apiFetch, authUser, runMutation, setTasks, setTrashTasks]
   );
 
   const handlePermanentDeleteTask = useCallback(
     (taskId: string) => {
-      setTrashTasks((prev) => prev.filter((t) => t.id !== taskId));
+      const nextTrash = trashTasksRef.current.filter((t) => t.id !== taskId);
+      trashTasksRef.current = nextTrash;
+      setTrashTasks(nextTrash);
       if (authUser) {
-        apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/permanent`, {
-          method: 'DELETE',
-        }).catch(console.error);
+        return runMutation(
+          `task:${taskId}`,
+          () =>
+            apiFetch(`/api/tasks/${encodeURIComponent(taskId)}/permanent`, {
+              method: 'DELETE',
+            }),
+          'The task could not be permanently deleted. Your workspace was refreshed.'
+        );
       }
+      return undefined;
     },
-    [apiFetch, authUser, setTrashTasks]
+    [apiFetch, authUser, runMutation, setTrashTasks]
   );
 
   const handleReorderTasks = useCallback(
     (orderedPendingIds: string[]) => {
-      setTasks((prev) => {
-        const orderIndex = new Map<string, number>();
-        orderedPendingIds.forEach((id, idx) => orderIndex.set(id, idx));
-        return prev.map((t) =>
-          orderIndex.has(t.id) ? { ...t, order: orderIndex.get(t.id)! } : t
-        );
-      });
+      const orderIndex = new Map<string, number>();
+      orderedPendingIds.forEach((id, idx) => orderIndex.set(id, idx));
+      const nextTasks = tasksRef.current.map((t) =>
+        orderIndex.has(t.id) ? { ...t, order: orderIndex.get(t.id)! } : t
+      );
+      tasksRef.current = nextTasks;
+      setTasks(nextTasks);
       if (authUser) {
-        apiFetch('/api/tasks/reorder', {
-          method: 'PUT',
-          body: JSON.stringify({ orderedIds: orderedPendingIds }),
-        }).catch(console.error);
+        return runMutation(
+          'tasks:reorder',
+          () =>
+            apiFetch('/api/tasks/reorder', {
+              method: 'PUT',
+              body: JSON.stringify({ orderedIds: orderedPendingIds }),
+            }),
+          'Task ordering could not be saved. Your workspace was refreshed.'
+        );
       }
+      return undefined;
     },
-    [apiFetch, authUser, setTasks]
+    [apiFetch, authUser, runMutation, setTasks]
   );
 
   const handleDismissTaskReminder = useCallback(
     (taskId: string) => {
-      setTasks((prev) =>
-        prev.map((t) => {
-          if (t.id !== taskId) return t;
-          const updated = { ...t, reminderDismissedAt: new Date().toISOString() };
-          syncTask(updated);
-          return updated;
-        })
-      );
+      const target = tasksRef.current.find((t) => t.id === taskId);
+      if (!target) return;
+      const updated = { ...target, reminderDismissedAt: new Date().toISOString() };
+      const nextTasks = tasksRef.current.map((t) => (t.id === taskId ? updated : t));
+      tasksRef.current = nextTasks;
+      setTasks(nextTasks);
+      syncTask(updated);
     },
     [setTasks, syncTask]
   );
 
   const handleSnoozeTask = useCallback(
     (taskId: string, untilIso: string) => {
-      setTasks((prev) =>
-        prev.map((t) => {
-          if (t.id !== taskId) return t;
-          const updated = { ...t, snoozedUntil: untilIso };
-          syncTask(updated);
-          return updated;
-        })
-      );
+      const target = tasksRef.current.find((t) => t.id === taskId);
+      if (!target) return;
+      const updated = { ...target, snoozedUntil: untilIso };
+      const nextTasks = tasksRef.current.map((t) => (t.id === taskId ? updated : t));
+      tasksRef.current = nextTasks;
+      setTasks(nextTasks);
+      syncTask(updated);
     },
     [setTasks, syncTask]
   );
@@ -434,19 +828,23 @@ export default function App() {
   const syncRecurring = useCallback(
     (rule: RecurringRule) => {
       if (!authUser) return;
-      apiFetch('/api/recurring', { method: 'POST', body: JSON.stringify(rule) }).catch(
-        console.error
+      return runMutation(
+        `recurring:${rule.id}`,
+        () => apiFetch('/api/recurring', { method: 'POST', body: JSON.stringify(rule) }),
+        'Recurring-task changes could not be saved. Your workspace was refreshed.'
       );
     },
-    [apiFetch, authUser]
+    [apiFetch, authUser, runMutation]
   );
 
   const handleSaveRecurringRule = useCallback(
     (rule: RecurringRule) => {
-      setRecurringRules((prev) => {
-        const exists = prev.some((r) => r.id === rule.id);
-        return exists ? prev.map((r) => (r.id === rule.id ? rule : r)) : [rule, ...prev];
-      });
+      const exists = recurringRulesRef.current.some((r) => r.id === rule.id);
+      const nextRules = exists
+        ? recurringRulesRef.current.map((r) => (r.id === rule.id ? rule : r))
+        : [rule, ...recurringRulesRef.current];
+      recurringRulesRef.current = nextRules;
+      setRecurringRules(nextRules);
       syncRecurring(rule);
     },
     [setRecurringRules, syncRecurring]
@@ -454,82 +852,83 @@ export default function App() {
 
   const handleDeleteRecurringRule = useCallback(
     (ruleId: string) => {
-      setRecurringRules((prev) => prev.filter((r) => r.id !== ruleId));
+      const nextRules = recurringRulesRef.current.filter((r) => r.id !== ruleId);
+      recurringRulesRef.current = nextRules;
+      setRecurringRules(nextRules);
       if (authUser) {
-        apiFetch(`/api/recurring/${encodeURIComponent(ruleId)}`, { method: 'DELETE' }).catch(
-          console.error
+        return runMutation(
+          `recurring:${ruleId}`,
+          () => apiFetch(`/api/recurring/${encodeURIComponent(ruleId)}`, { method: 'DELETE' }),
+          'The recurring task could not be deleted. Your workspace was refreshed.'
         );
       }
+      return undefined;
     },
-    [apiFetch, authUser, setRecurringRules]
+    [apiFetch, authUser, runMutation, setRecurringRules]
   );
 
   const handleToggleRuleActive = useCallback(
     (ruleId: string) => {
-      setRecurringRules((prev) =>
-        prev.map((r) => {
-          if (r.id !== ruleId) return r;
-          const updated = { ...r, active: !r.active };
-          syncRecurring(updated);
-          return updated;
-        })
-      );
+      const target = recurringRulesRef.current.find((r) => r.id === ruleId);
+      if (!target) return;
+      const updated = { ...target, active: !target.active };
+      const nextRules = recurringRulesRef.current.map((r) => (r.id === ruleId ? updated : r));
+      recurringRulesRef.current = nextRules;
+      setRecurringRules(nextRules);
+      syncRecurring(updated);
     },
     [setRecurringRules, syncRecurring]
   );
 
   const handleToggleRecurringComplete = useCallback(
     (ruleId: string, dateKey: string) => {
-      setRecurringRules((prev) =>
-        prev.map((r) => {
-          if (r.id !== ruleId) return r;
-          const already = r.completedDates.includes(dateKey);
-          const updated: RecurringRule = {
-            ...r,
-            completedDates: already
-              ? r.completedDates.filter((d) => d !== dateKey)
-              : [...r.completedDates, dateKey],
-          };
-          syncRecurring(updated);
-          return updated;
-        })
-      );
+      const target = recurringRulesRef.current.find((r) => r.id === ruleId);
+      if (!target) return;
+      const already = target.completedDates.includes(dateKey);
+      const updated: RecurringRule = {
+        ...target,
+        completedDates: already
+          ? target.completedDates.filter((d) => d !== dateKey)
+          : [...target.completedDates, dateKey],
+      };
+      const nextRules = recurringRulesRef.current.map((r) => (r.id === ruleId ? updated : r));
+      recurringRulesRef.current = nextRules;
+      setRecurringRules(nextRules);
+      syncRecurring(updated);
     },
     [setRecurringRules, syncRecurring]
   );
 
   const handleCompleteRecurringStrict = useCallback(
     (ruleId: string, dateKey: string) => {
-      setRecurringRules((prev) =>
-        prev.map((r) => {
-          if (r.id !== ruleId) return r;
-          const updated: RecurringRule = {
-            ...r,
-            completedDates: r.completedDates.includes(dateKey)
-              ? r.completedDates
-              : [...r.completedDates, dateKey],
-            dismissedDates: r.dismissedDates.includes(dateKey)
-              ? r.dismissedDates
-              : [...r.dismissedDates, dateKey],
-          };
-          syncRecurring(updated);
-          return updated;
-        })
-      );
+      const target = recurringRulesRef.current.find((r) => r.id === ruleId);
+      if (!target) return;
+      const updated: RecurringRule = {
+        ...target,
+        completedDates: target.completedDates.includes(dateKey)
+          ? target.completedDates
+          : [...target.completedDates, dateKey],
+        dismissedDates: target.dismissedDates.includes(dateKey)
+          ? target.dismissedDates
+          : [...target.dismissedDates, dateKey],
+      };
+      const nextRules = recurringRulesRef.current.map((r) => (r.id === ruleId ? updated : r));
+      recurringRulesRef.current = nextRules;
+      setRecurringRules(nextRules);
+      syncRecurring(updated);
     },
     [setRecurringRules, syncRecurring]
   );
 
   const handleDismissRecurringReminder = useCallback(
     (ruleId: string, dateKey: string) => {
-      setRecurringRules((prev) =>
-        prev.map((r) => {
-          if (r.id !== ruleId || r.dismissedDates.includes(dateKey)) return r;
-          const updated = { ...r, dismissedDates: [...r.dismissedDates, dateKey] };
-          syncRecurring(updated);
-          return updated;
-        })
-      );
+      const target = recurringRulesRef.current.find((r) => r.id === ruleId);
+      if (!target || target.dismissedDates.includes(dateKey)) return;
+      const updated = { ...target, dismissedDates: [...target.dismissedDates, dateKey] };
+      const nextRules = recurringRulesRef.current.map((r) => (r.id === ruleId ? updated : r));
+      recurringRulesRef.current = nextRules;
+      setRecurringRules(nextRules);
+      syncRecurring(updated);
     },
     [setRecurringRules, syncRecurring]
   );
@@ -538,110 +937,135 @@ export default function App() {
   const handleAddTab = useCallback(
     (name: string, icon: string) => {
       const id = `tab-${Date.now()}`;
-      const newTab: TaskTab = { id, name, icon, order: tabs.length };
-      setTabs((prev) => [...prev, newTab]);
+      const newTab: TaskTab = { id, name, icon, order: tabsRef.current.length };
+      const nextTabs = [...tabsRef.current, newTab];
+      tabsRef.current = nextTabs;
+      setTabs(nextTabs);
       if (authUser) {
-        apiFetch('/api/tabs', { method: 'POST', body: JSON.stringify(newTab) }).catch(
-          console.error
+        return runMutation(
+          `tab:${newTab.id}`,
+          () => apiFetch('/api/tabs', { method: 'POST', body: JSON.stringify(newTab) }),
+          'The tab could not be saved. Your workspace was refreshed.'
         );
       }
+      return undefined;
     },
-    [apiFetch, authUser, setTabs, tabs.length]
+    [apiFetch, authUser, runMutation, setTabs]
   );
 
   const handleUpdateTab = useCallback(
     (tabId: string, name: string, icon: string) => {
-      setTabs((prev) =>
-        prev.map((t) => {
-          if (t.id !== tabId) return t;
-          const updated = { ...t, name, icon };
-          if (authUser) {
-            apiFetch('/api/tabs', { method: 'POST', body: JSON.stringify(updated) }).catch(
-              console.error
-            );
-          }
-          return updated;
-        })
-      );
+      const target = tabsRef.current.find((t) => t.id === tabId);
+      if (!target) return;
+      const updated = { ...target, name, icon };
+      const nextTabs = tabsRef.current.map((t) => (t.id === tabId ? updated : t));
+      tabsRef.current = nextTabs;
+      setTabs(nextTabs);
+      if (authUser) {
+        runMutation(
+          `tab:${updated.id}`,
+          () => apiFetch('/api/tabs', { method: 'POST', body: JSON.stringify(updated) }),
+          'The tab could not be updated. Your workspace was refreshed.'
+        );
+      }
     },
-    [apiFetch, authUser, setTabs]
+    [apiFetch, authUser, runMutation, setTabs]
   );
 
   const handleDeleteTab = useCallback(
     (tabId: string) => {
-      setTabs((prev) => {
-        if (prev.length <= 1) return prev;
-        const remaining = prev.filter((t) => t.id !== tabId);
-        const fallbackId = remaining[0].id;
-        setTasks((tPrev) =>
-          tPrev.map((t) => (t.tabId === tabId ? { ...t, tabId: fallbackId } : t))
+      if (tabsRef.current.length <= 1) return;
+      const remaining = tabsRef.current.filter((t) => t.id !== tabId);
+      const fallbackId = remaining[0].id;
+      const nextTasks = tasksRef.current.map((t) =>
+        t.tabId === tabId ? { ...t, tabId: fallbackId } : t
+      );
+      const nextRules = recurringRulesRef.current.map((r) =>
+        r.tabId === tabId ? { ...r, tabId: fallbackId } : r
+      );
+      tabsRef.current = remaining;
+      tasksRef.current = nextTasks;
+      recurringRulesRef.current = nextRules;
+      setTabs(remaining);
+      setTasks(nextTasks);
+      setRecurringRules(nextRules);
+      if (selectedTabId === tabId) setSelectedTabId('all');
+      if (authUser) {
+        runMutation(
+          `tab:${tabId}`,
+          () =>
+            apiFetch(
+              `/api/tabs/${encodeURIComponent(tabId)}?fallbackTabId=${encodeURIComponent(fallbackId)}`,
+              { method: 'DELETE' }
+            ),
+          'The tab could not be deleted. Your workspace was refreshed.'
         );
-        setRecurringRules((rPrev) =>
-          rPrev.map((r) => (r.tabId === tabId ? { ...r, tabId: fallbackId } : r))
-        );
-        if (selectedTabId === tabId) setSelectedTabId('all');
-        if (authUser) {
-          apiFetch(
-            `/api/tabs/${encodeURIComponent(tabId)}?fallbackTabId=${encodeURIComponent(fallbackId)}`,
-            { method: 'DELETE' }
-          ).catch(console.error);
-        }
-        return remaining;
-      });
+      }
     },
-    [apiFetch, authUser, selectedTabId, setRecurringRules, setTabs, setTasks]
+    [apiFetch, authUser, runMutation, selectedTabId, setRecurringRules, setTabs, setTasks]
   );
 
   // Preferences Sync
   const handleUpdateTheme = useCallback(
     (patch: Partial<ThemeSettings>) => {
-      setThemeSettings((prev) => {
-        const next = { ...prev, ...patch };
-        if (authUser) {
-          apiFetch('/api/preferences', {
-            method: 'PUT',
-            body: JSON.stringify({ themeSettings: next }),
-          }).catch(console.error);
-        }
-        return next;
-      });
+      const next = { ...themeSettingsRef.current, ...patch };
+      themeSettingsRef.current = next;
+      setThemeSettings(next);
+      if (authUser) {
+        runMutation(
+          'preferences:theme',
+          () =>
+            apiFetch('/api/preferences', {
+              method: 'PUT',
+              body: JSON.stringify({ themeSettings: next }),
+            }),
+          'Theme settings could not be saved. Your workspace was refreshed.'
+        );
+      }
     },
-    [apiFetch, authUser, setThemeSettings]
+    [apiFetch, authUser, runMutation, setThemeSettings]
   );
 
   const handleUpdateReminderPrefs = useCallback(
     (patch: Partial<ReminderPreferences>) => {
-      setReminderPrefs((prev) => {
-        const next = { ...prev, ...patch };
-        if (authUser) {
-          apiFetch('/api/preferences', {
-            method: 'PUT',
-            body: JSON.stringify({ reminderPrefs: next }),
-          }).catch(console.error);
-        }
-        return next;
-      });
+      const next = { ...reminderPrefsRef.current, ...patch };
+      reminderPrefsRef.current = next;
+      setReminderPrefs(next);
+      if (authUser) {
+        runMutation(
+          'preferences:reminders',
+          () =>
+            apiFetch('/api/preferences', {
+              method: 'PUT',
+              body: JSON.stringify({ reminderPrefs: next }),
+            }),
+          'Reminder settings could not be saved. Your workspace was refreshed.'
+        );
+      }
     },
-    [apiFetch, authUser, setReminderPrefs]
+    [apiFetch, authUser, runMutation, setReminderPrefs]
   );
 
   const handleClearCompleted = useCallback(() => {
     const deletedAt = new Date().toISOString();
-    setTasks((prev) => {
-      const done = prev.filter((t) => t.completed);
-      if (done.length > 0) {
-        setTrashTasks((tPrev) => [...done.map((d) => ({ ...d, deletedAt })), ...tPrev]);
-        if (authUser) {
-          done.forEach((d) => {
-            apiFetch(`/api/tasks/${encodeURIComponent(d.id)}`, { method: 'DELETE' }).catch(
-              console.error
-            );
-          });
-        }
-      }
-      return prev.filter((t) => !t.completed);
-    });
-  }, [apiFetch, authUser, setTasks, setTrashTasks]);
+    const done = tasksRef.current.filter((t) => t.completed);
+    if (done.length === 0) return;
+    const nextTrash = [...done.map((d) => ({ ...d, deletedAt })), ...trashTasksRef.current];
+    const nextTasks = tasksRef.current.filter((t) => !t.completed);
+    trashTasksRef.current = nextTrash;
+    tasksRef.current = nextTasks;
+    setTrashTasks(nextTrash);
+    setTasks(nextTasks);
+    if (authUser) {
+      done.forEach((d) => {
+        runMutation(
+          `task:${d.id}`,
+          () => apiFetch(`/api/tasks/${encodeURIComponent(d.id)}`, { method: 'DELETE' }),
+          'Completed tasks could not be moved to trash. Your workspace was refreshed.'
+        );
+      });
+    }
+  }, [apiFetch, authUser, runMutation, setTasks, setTrashTasks]);
 
   // Reminder Engine
   const {
@@ -655,6 +1079,7 @@ export default function App() {
     recurringRules,
     tabs,
     preferences: reminderPrefs,
+    accountUid: authUser?.uid ?? null,
     onDismissTaskReminder: handleDismissTaskReminder,
     onCompleteTask: handleCompleteTaskStrict,
     onSnoozeTask: handleSnoozeTask,
@@ -676,6 +1101,52 @@ export default function App() {
 
   if (!authUser) {
     return <LoginScreen loading={authLoading} error={authError} onSignIn={handleSignIn} />;
+  }
+
+  if (workspaceError) {
+    return (
+      <main
+        className="min-h-dvh flex items-center justify-center px-5 py-10"
+        style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
+      >
+        <section
+          role="alert"
+          className="w-full max-w-md rounded-[2rem] border p-7 sm:p-9 shadow-2xl space-y-5"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-hairline)',
+          }}
+        >
+          <div className="space-y-2">
+            <h1 className="text-2xl font-bold tracking-tight">Workspace unavailable</h1>
+            <p className="text-sm leading-6" style={{ color: 'var(--text-secondary)' }}>
+              {workspaceError}
+            </p>
+          </div>
+          <div className="flex gap-3">
+            <button
+              type="button"
+              onClick={retryWorkspaceLoad}
+              className="flex-1 min-h-12 rounded-2xl font-semibold cursor-pointer"
+              style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
+            >
+              Try again
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="min-h-12 px-4 rounded-2xl border font-semibold cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-surface-elevated)',
+                borderColor: 'var(--border-hairline)',
+              }}
+            >
+              Sign out
+            </button>
+          </div>
+        </section>
+      </main>
+    );
   }
 
   const openNewTask = (preset?: Partial<Task>) => {
@@ -702,6 +1173,27 @@ export default function App() {
         color: 'var(--text-primary)',
       }}
     >
+      {operationError && (
+        <div
+          role="alert"
+          className="fixed top-3 left-3 right-3 z-[60] mx-auto flex max-w-2xl items-center justify-between gap-3 rounded-2xl border px-4 py-3 shadow-xl"
+          style={{
+            backgroundColor: 'var(--bg-surface-elevated)',
+            borderColor: 'var(--border-hairline)',
+          }}
+        >
+          <p className="text-sm font-medium">{operationError}</p>
+          <button
+            type="button"
+            onClick={() => setOperationError(null)}
+            className="min-h-[36px] rounded-xl px-3 text-xs font-semibold cursor-pointer"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Ambient Radial Warm Glow */}
       {themeSettings.ambientGlow && (
         <div
