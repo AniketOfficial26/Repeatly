@@ -51,7 +51,7 @@ export function TabManagerModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm sm:p-4 animate-fade-in"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -59,7 +59,7 @@ export function TabManagerModal({
       <div
         role="dialog"
         aria-modal="true"
-        className="w-full sm:max-w-md max-h-[88dvh] flex flex-col rounded-t-3xl sm:rounded-3xl border shadow-2xl overflow-hidden theme-transition"
+        className="w-full sm:max-w-md max-h-[88dvh] flex flex-col rounded-t-3xl sm:rounded-3xl border shadow-2xl overflow-hidden theme-transition animate-sheet-in"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-hairline)',
@@ -87,11 +87,11 @@ export function TabManagerModal({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+        <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-5 space-y-5">
           {/* Create Tab Form */}
           <form
             onSubmit={handleCreate}
-            className="rounded-2xl border p-4 space-y-3"
+            className="rounded-2xl border p-3.5 sm:p-4 space-y-3 min-w-0"
             style={{
               backgroundColor: 'var(--bg-surface-elevated)',
               borderColor: 'var(--border-hairline)',
@@ -100,13 +100,14 @@ export function TabManagerModal({
             <label className="text-xs font-semibold block" style={{ color: 'var(--text-secondary)' }}>
               Create New Tab
             </label>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               <input
                 type="text"
+                maxLength={100}
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                placeholder="e.g., Groceries, Maintenance, Fitness"
-                className="flex-1 min-h-[44px] px-3.5 rounded-xl border text-sm outline-none"
+                placeholder="e.g., Groceries, Fitness"
+                className="flex-1 min-w-0 min-h-[44px] px-3.5 rounded-xl border text-sm outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   borderColor: 'var(--border-hairline)',
@@ -115,7 +116,7 @@ export function TabManagerModal({
               />
               <button
                 type="submit"
-                className="min-h-[44px] px-4 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                className="min-h-[44px] px-3.5 sm:px-4 rounded-xl text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0 transition-transform active:scale-[0.97]"
                 style={{
                   backgroundColor: 'var(--accent)',
                   color: 'var(--accent-fg)',
@@ -163,13 +164,14 @@ export function TabManagerModal({
                   }}
                 >
                   {isEditing ? (
-                    <div className="flex-1 space-y-2">
-                      <div className="flex items-center gap-2">
+                    <div className="flex-1 min-w-0 space-y-2">
+                      <div className="flex items-center gap-2 min-w-0">
                         <input
                           type="text"
+                          maxLength={100}
                           value={editName}
                           onChange={(e) => setEditName(e.target.value)}
-                          className="flex-1 min-h-[40px] px-3 rounded-xl border text-sm outline-none"
+                          className="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl border text-sm outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
                           style={{
                             backgroundColor: 'var(--bg-surface)',
                             borderColor: 'var(--border-hairline)',
@@ -180,7 +182,7 @@ export function TabManagerModal({
                           type="button"
                           onClick={() => saveEdit(tab.id)}
                           aria-label="Save tab"
-                          className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center cursor-pointer"
+                          className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center cursor-pointer shrink-0"
                           style={{ backgroundColor: 'var(--accent)', color: 'var(--accent-fg)' }}
                         >
                           <Check className="w-4 h-4" />

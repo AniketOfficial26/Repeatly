@@ -20,6 +20,13 @@ interface TaskEditorSheetProps {
 
 const TIME_PRESETS = ['08:00', '09:30', '12:00', '15:00', '18:00', '20:30'];
 
+function createNewTaskId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `task-${crypto.randomUUID()}`;
+  }
+  return `task-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 function shiftTimeByMinutes(timeStr: string, deltaMins: number): string {
   const [hh, mm] = timeStr.split(':').map(Number);
   const total = ((Number.isNaN(hh) ? 9 : hh) * 60 + (Number.isNaN(mm) ? 0 : mm) + deltaMins + 1440) % 1440;
@@ -51,16 +58,20 @@ export function TaskEditorSheet({
   const [reminderEnabled, setReminderEnabled] = useState(false);
   const [customDelivery, setCustomDelivery] = useState(false);
   const [channels, setChannels] = useState<ReminderChannels>(globalReminderPrefs.channels);
+  const [titleError, setTitleError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
+    setTitleError(null);
+    setIsSubmitting(false);
     if (editingTask) {
       setTitle(editingTask.title);
       setNotes(editingTask.notes ?? '');
       setDate(editingTask.date);
       setHasTime(!!editingTask.time);
       setTime(editingTask.time ?? '09:00');
-      setTabId(editingTask.tabId);
+      setTabId(tabs.some((t) => t.id === editingTask.tabId) ? editingTask.tabId : (tabs[0]?.id ?? 'home'));
       setHighlighted(!!editingTask.highlighted);
       setReminderEnabled(editingTask.reminderEnabled);
       if (editingTask.reminderChannels) {
@@ -77,7 +88,12 @@ export function TaskEditorSheet({
       const presetHasTime = !!preset?.time;
       setHasTime(presetHasTime);
       setTime(preset?.time ?? '09:00');
-      setTabId(preset?.tabId ?? tabs[0]?.id ?? 'home');
+      const presetTabId = preset?.tabId;
+      setTabId(
+        presetTabId && tabs.some((t) => t.id === presetTabId)
+          ? presetTabId
+          : (tabs[0]?.id ?? 'home')
+      );
       setHighlighted(!!preset?.highlighted);
       setReminderEnabled(!!preset?.reminderEnabled);
       setCustomDelivery(false);
@@ -89,22 +105,32 @@ export function TaskEditorSheet({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     const trimmed = title.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      setTitleError('Please enter a task title.');
+      return;
+    }
+    if (trimmed.length > 200) {
+      setTitleError('Task title must be 200 characters or fewer.');
+      return;
+    }
+    setIsSubmitting(true);
 
     const effectiveTime = hasTime ? time : undefined;
     const effectiveReminder = effectiveTime ? reminderEnabled : false;
+    const resolvedTabId = tabs.some((t) => t.id === tabId) ? tabId : (tabs[0]?.id ?? tabId);
 
     const nextTask: Task = {
-      id: editingTask?.id ?? `task-${Date.now()}`,
+      id: editingTask?.id ?? createNewTaskId(),
       title: trimmed,
       notes: notes.trim() || undefined,
       date,
       time: effectiveTime,
-      tabId,
+      tabId: resolvedTabId,
       completed: editingTask?.completed ?? false,
       completedAt: editingTask?.completedAt,
-      order: editingTask?.order ?? Date.now(),
+      order: editingTask?.order ?? 0,
       highlighted,
       reminderEnabled: effectiveReminder,
       reminderChannels: effectiveReminder && customDelivery ? channels : undefined,
@@ -126,7 +152,7 @@ export function TaskEditorSheet({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-sm sm:p-4 animate-fade-in"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -134,7 +160,8 @@ export function TaskEditorSheet({
       <div
         role="dialog"
         aria-modal="true"
-        className="w-full sm:max-w-lg max-h-[92dvh] flex flex-col rounded-t-3xl sm:rounded-3xl border shadow-2xl overflow-hidden theme-transition"
+        aria-labelledby="task-editor-title"
+        className="w-full sm:max-w-lg max-h-[92dvh] flex flex-col rounded-t-3xl sm:rounded-3xl border shadow-2xl overflow-hidden theme-transition animate-sheet-in"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-hairline)',
@@ -142,16 +169,16 @@ export function TaskEditorSheet({
         }}
       >
         {/* Mobile Sheet Handle */}
-        <div className="sm:hidden pt-3 pb-1 flex justify-center">
+        <div className="sm:hidden pt-3 pb-1 flex justify-center shrink-0">
           <div className="w-10 h-1.5 rounded-full opacity-25" style={{ backgroundColor: 'var(--text-primary)' }} />
         </div>
 
         {/* Sheet Header */}
         <div
-          className="px-5 py-3.5 flex items-center justify-between border-b"
+          className="px-5 py-3.5 flex items-center justify-between border-b shrink-0"
           style={{ borderColor: 'var(--border-hairline)' }}
         >
-          <h2 className="text-lg font-bold">
+          <h2 id="task-editor-title" className="text-lg font-bold">
             {editingTask ? 'Edit Task & Time' : 'New Task'}
           </h2>
           <div className="flex items-center gap-1">
@@ -163,7 +190,7 @@ export function TaskEditorSheet({
                   onClose();
                 }}
                 aria-label="Delete task"
-                className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center text-red-500 hover:bg-red-500/10 cursor-pointer"
+                className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-red-500 hover:bg-red-500/10 cursor-pointer transition-colors"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -172,7 +199,7 @@ export function TaskEditorSheet({
               type="button"
               onClick={onClose}
               aria-label="Close editor"
-              className="min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center cursor-pointer"
+              className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center cursor-pointer transition-colors"
               style={{ color: 'var(--text-secondary)' }}
             >
               <X className="w-5 h-5" />
@@ -180,97 +207,117 @@ export function TaskEditorSheet({
           </div>
         </div>
 
-        {/* Scrollable Body */}
-        <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-5 space-y-5">
-          {/* Title & Notes */}
-          <div className="space-y-3">
-            <input
-              type="text"
-              required
-              autoFocus
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="What needs to get done?"
-              className="w-full min-h-[48px] px-4 rounded-2xl border text-base font-medium outline-none"
-              style={{
-                backgroundColor: 'var(--bg-surface-elevated)',
-                borderColor: 'var(--border-hairline)',
-                color: 'var(--text-primary)',
-              }}
-            />
-            <textarea
-              rows={2}
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              placeholder="Optional notes or checklist details..."
-              className="w-full p-4 rounded-2xl border text-sm outline-none resize-none"
-              style={{
-                backgroundColor: 'var(--bg-surface-elevated)',
-                borderColor: 'var(--border-hairline)',
-                color: 'var(--text-primary)',
-              }}
-            />
-          </div>
-
-          {/* Tab Selector */}
-          <div className="space-y-2">
-            <label className="text-xs font-semibold block" style={{ color: 'var(--text-secondary)' }}>
-              Tab Category
-            </label>
-            <div className="flex flex-wrap gap-2">
-              {tabs.map((tab) => {
-                const active = tabId === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setTabId(tab.id)}
-                    className="min-h-[40px] px-3.5 rounded-2xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer theme-transition"
-                    style={{
-                      backgroundColor: active ? 'var(--accent)' : 'var(--bg-surface-elevated)',
-                      color: active ? 'var(--accent-fg)' : 'var(--text-primary)',
-                      borderColor: active ? 'transparent' : 'var(--border-hairline)',
-                    }}
-                  >
-                    <TabIcon name={tab.icon} className="w-3.5 h-3.5" />
-                    <span>{tab.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Date Picker + Quick Shortcuts */}
-          <div className="space-y-2">
-            <label className="text-xs font-semibold block" style={{ color: 'var(--text-secondary)' }}>
-              Date
-            </label>
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="w-full sm:flex-1 min-w-[220px]">
-                <DatePicker value={date} onChange={setDate} />
-              </div>
-              {[
-                { label: 'Today', val: todayKey },
-                { label: 'Tomorrow', val: addDays(todayKey, 1) },
-                { label: '+3 Days', val: addDays(todayKey, 3) },
-              ].map((quick) => (
-                <button
-                  key={quick.label}
-                  type="button"
-                  onClick={() => setDate(quick.val)}
-                  className="min-h-[44px] px-3 rounded-2xl border text-xs font-medium cursor-pointer"
-                  style={{
-                    backgroundColor:
-                      date === quick.val ? 'var(--accent-soft)' : 'var(--bg-surface-elevated)',
-                    borderColor:
-                      date === quick.val ? 'var(--accent)' : 'var(--border-hairline)',
+        {/* Form with Scrollable Body + Sticky Action Footer */}
+        <form onSubmit={handleSubmit} noValidate className="flex-1 min-h-0 flex flex-col">
+          <div className="flex-1 overflow-y-auto overflow-x-hidden p-4 sm:p-5 space-y-5">
+            {/* Title & Notes */}
+            <div className="space-y-2.5">
+              <div>
+                <label htmlFor="task-title-input" className="text-xs font-semibold block mb-1.5" style={{ color: 'var(--text-secondary)' }}>
+                  Task Title
+                </label>
+                <input
+                  id="task-title-input"
+                  type="text"
+                  maxLength={200}
+                  autoFocus={!editingTask}
+                  value={title}
+                  onChange={(e) => {
+                    setTitle(e.target.value);
+                    if (titleError) setTitleError(null);
                   }}
-                >
-                  {quick.label}
-                </button>
-              ))}
+                  placeholder="What needs to get done?"
+                  aria-invalid={!!titleError}
+                  className="w-full min-h-[48px] px-4 rounded-2xl border text-base font-medium outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                  style={{
+                    backgroundColor: 'var(--bg-surface-elevated)',
+                    borderColor: titleError ? '#ef4444' : 'var(--border-hairline)',
+                    color: 'var(--text-primary)',
+                  }}
+                />
+                {titleError && (
+                  <p role="alert" className="mt-1.5 text-xs font-medium text-red-500">
+                    {titleError}
+                  </p>
+                )}
+              </div>
+
+              <textarea
+                rows={2}
+                maxLength={5000}
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Optional notes or checklist details..."
+                className="w-full p-3.5 rounded-2xl border text-sm outline-none resize-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                style={{
+                  backgroundColor: 'var(--bg-surface-elevated)',
+                  borderColor: 'var(--border-hairline)',
+                  color: 'var(--text-primary)',
+                }}
+              />
             </div>
-          </div>
+
+            {/* Tab Selector */}
+            <div className="space-y-2">
+              <label className="text-xs font-semibold block" style={{ color: 'var(--text-secondary)' }}>
+                Category
+              </label>
+              <div className="flex flex-wrap gap-2">
+                {tabs.map((tab) => {
+                  const active = tabId === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setTabId(tab.id)}
+                      className="min-h-[42px] px-3.5 rounded-2xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer theme-transition active:scale-[0.98]"
+                      style={{
+                        backgroundColor: active ? 'var(--accent)' : 'var(--bg-surface-elevated)',
+                        color: active ? 'var(--accent-fg)' : 'var(--text-primary)',
+                        borderColor: active ? 'transparent' : 'var(--border-hairline)',
+                      }}
+                    >
+                      <TabIcon name={tab.icon} className="w-3.5 h-3.5" />
+                      <span>{tab.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Date Picker + Quick Shortcuts */}
+            <div className="space-y-2">
+              <label className="text-xs font-semibold block" style={{ color: 'var(--text-secondary)' }}>
+                Date
+              </label>
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <div className="w-full sm:flex-1 min-w-0">
+                  <DatePicker value={date} onChange={setDate} />
+                </div>
+                <div className="flex flex-wrap gap-2 w-full sm:w-auto">
+                  {[
+                    { label: 'Today', val: todayKey },
+                    { label: 'Tomorrow', val: addDays(todayKey, 1) },
+                    { label: '+3 Days', val: addDays(todayKey, 3) },
+                  ].map((quick) => (
+                    <button
+                      key={quick.label}
+                      type="button"
+                      onClick={() => setDate(quick.val)}
+                      className="min-h-[44px] px-3 rounded-2xl border text-xs font-medium cursor-pointer transition-colors"
+                      style={{
+                        backgroundColor:
+                          date === quick.val ? 'var(--accent-soft)' : 'var(--bg-surface-elevated)',
+                        borderColor:
+                          date === quick.val ? 'var(--accent)' : 'var(--border-hairline)',
+                      }}
+                    >
+                      {quick.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
 
           {/* Optional Time Editor & Persistent Reminder */}
           <div
@@ -281,11 +328,15 @@ export function TaskEditorSheet({
             }}
           >
             <div className="flex items-center justify-between gap-3">
-              <label className="flex items-center gap-2.5 text-sm font-semibold cursor-pointer">
+              <label
+                htmlFor="include-specific-time"
+                className="flex items-center gap-2.5 text-sm font-semibold cursor-pointer"
+              >
                 <Clock className="w-4 h-4" style={{ color: 'var(--text-secondary)' }} />
                 <span>Include Specific Time</span>
               </label>
               <input
+                id="include-specific-time"
                 type="checkbox"
                 checked={hasTime}
                 onChange={(e) => {
@@ -449,16 +500,23 @@ export function TaskEditorSheet({
               type="checkbox"
               checked={highlighted}
               onChange={(e) => setHighlighted(e.target.checked)}
-              className="w-4 h-4"
+              className="w-4 h-4 accent-[var(--accent)]"
             />
           </label>
+          </div>
 
-          {/* Save Button */}
-          <div className="pt-1 flex items-center gap-3">
+          {/* Sticky Action Footer */}
+          <div
+            className="px-4 sm:px-5 py-3.5 border-t flex items-center gap-3 shrink-0 pb-[calc(0.875rem+env(safe-area-inset-bottom))]"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-hairline)',
+            }}
+          >
             <button
               type="button"
               onClick={onClose}
-              className="min-h-[48px] px-5 rounded-2xl border text-sm font-semibold cursor-pointer"
+              className="min-h-[48px] px-5 rounded-2xl border text-sm font-semibold cursor-pointer transition-colors"
               style={{
                 backgroundColor: 'var(--bg-surface-elevated)',
                 borderColor: 'var(--border-hairline)',
@@ -468,7 +526,8 @@ export function TaskEditorSheet({
             </button>
             <button
               type="submit"
-              className="flex-1 min-h-[48px] px-6 rounded-2xl text-sm font-bold cursor-pointer transition-transform active:scale-[0.98]"
+              disabled={isSubmitting}
+              className="flex-1 min-h-[48px] px-6 rounded-2xl text-sm font-bold cursor-pointer transition-transform active:scale-[0.98] disabled:opacity-60"
               style={{
                 backgroundColor: 'var(--accent)',
                 color: 'var(--accent-fg)',

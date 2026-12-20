@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { User } from 'firebase/auth';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -47,6 +47,8 @@ vi.mock('./utils/soundEngine', () => ({
 }));
 
 import App from './App';
+import { validateTask } from './apiValidation';
+import { getTodayKey } from './utils/dateUtils';
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void;
@@ -97,6 +99,7 @@ describe('App session-change recovery isolation', () => {
   });
 
   afterEach(() => {
+    cleanup();
     vi.restoreAllMocks();
   });
 
@@ -244,6 +247,164 @@ describe('App session-change recovery isolation', () => {
     expect(screen.getByText('User B Initial Task')).toBeTruthy();
     expect(screen.getByText('User B New Task')).toBeTruthy();
     expect(fetchMock).toHaveBeenCalled();
+  });
+
+  it('creates a task via TaskEditorSheet with valid order, prevents duplicate submit, and gates reminder until persisted', async () => {
+    const todayKey = getTodayKey();
+    const postDeferred = createDeferred<Response>();
+    const postedTasks: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/bootstrap') {
+        return makeJsonResponse({
+          tabs: [{ id: 'user-a_home', name: 'Home', icon: 'home', order: 0 }],
+          tasks: [],
+          trashTasks: [],
+          recurringRules: [],
+        });
+      }
+      if (url === '/api/tasks') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        postedTasks.push(body);
+        return postDeferred.promise;
+      }
+      return makeJsonResponse({ ok: true }, 200);
+    });
+
+    render(<App />);
+    const userA = makeMockUser('user-a', 'a@example.com');
+
+    await act(async () => {
+      mockFirebaseState.currentUser = userA;
+      await mockFirebaseState.listener?.(userA);
+    });
+
+    // Open New Task modal
+    const newTaskButtons = await screen.findAllByRole('button', { name: /New Task/i });
+    fireEvent.click(newTaskButtons[0]);
+
+    const titleInput = await screen.findByLabelText('Task Title');
+    fireEvent.change(titleInput, { target: { value: 'Doctor Appointment' } });
+
+    // Enable specific time (00:00 so it is immediately due today) and reminder
+    const timeCheckbox = screen.getByLabelText('Include Specific Time');
+    fireEvent.click(timeCheckbox);
+    const reminderCheckbox = screen.getByLabelText(/Persistent Continuous Reminder/i);
+    fireEvent.click(reminderCheckbox);
+
+    // Double-submit form rapidly — must only trigger one POST /api/tasks
+    const form = titleInput.closest('form')!;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+
+    await waitFor(() => {
+      expect(postedTasks).toHaveLength(1);
+    });
+
+    // Payload must pass backend validateTask (specifically order within [-100000, 100000])
+    expect(validateTask(postedTasks[0])).toBe(true);
+    expect(postedTasks[0].date).toBe(todayKey);
+
+    // While POST /api/tasks is pending, reminder alert MUST NOT fire
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+
+    // Resolve POST /api/tasks with persisted task
+    await act(async () => {
+      postDeferred.resolve(makeJsonResponse(postedTasks[0], 200));
+      await Promise.resolve();
+    });
+
+    expect((await screen.findAllByText('Doctor Appointment')).length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findByRole('alertdialog')).toBeTruthy();
+  });
+
+  it('removes unpersisted task, distinguishes refresh failure, and does not fire phantom reminder when save and refresh fail', async () => {
+    let bootstrapCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/bootstrap') {
+        bootstrapCount += 1;
+        if (bootstrapCount === 1) {
+          return makeJsonResponse({
+            tabs: [{ id: 'user-a_home', name: 'Home', icon: 'home', order: 0 }],
+            tasks: [],
+            trashTasks: [],
+            recurringRules: [],
+          });
+        }
+        return makeJsonResponse({ error: 'Network down' }, 503);
+      }
+      if (url === '/api/tasks') {
+        return makeJsonResponse({ error: 'Save failed' }, 500);
+      }
+      return makeJsonResponse({ ok: true }, 200);
+    });
+
+    render(<App />);
+    const userA = makeMockUser('user-a', 'a@example.com');
+
+    await act(async () => {
+      mockFirebaseState.currentUser = userA;
+      await mockFirebaseState.listener?.(userA);
+    });
+
+    const newTaskButtons = await screen.findAllByRole('button', { name: /New Task/i });
+    fireEvent.click(newTaskButtons[0]);
+
+    const titleInput = await screen.findByLabelText('Task Title');
+    fireEvent.change(titleInput, { target: { value: 'Unsaved Task' } });
+    fireEvent.click(screen.getByLabelText('Include Specific Time'));
+    fireEvent.click(screen.getByLabelText(/Persistent Continuous Reminder/i));
+    fireEvent.submit(titleInput.closest('form')!);
+
+    // Should distinguish save failure + refresh failure and remove unpersisted task
+    expect(
+      await screen.findByText(/Your workspace could not be refreshed/i)
+    ).toBeTruthy();
+    expect(screen.queryByText('Unsaved Task')).toBeNull();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('retries once with refreshed token on 401 during task creation and succeeds', async () => {
+    const userA = makeMockUser('user-a', 'a@example.com');
+    let postAttempts = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/api/bootstrap') {
+        return makeJsonResponse({
+          tabs: [{ id: 'user-a_home', name: 'Home', icon: 'home', order: 0 }],
+          tasks: [],
+          trashTasks: [],
+          recurringRules: [],
+        });
+      }
+      if (url === '/api/tasks') {
+        postAttempts += 1;
+        if (postAttempts === 1) {
+          return makeJsonResponse({ error: 'Expired token' }, 401);
+        }
+        return makeJsonResponse(JSON.parse(String(init?.body ?? '{}')), 200);
+      }
+      return makeJsonResponse({ ok: true }, 200);
+    });
+
+    render(<App />);
+    await act(async () => {
+      mockFirebaseState.currentUser = userA;
+      await mockFirebaseState.listener?.(userA);
+    });
+
+    const input = await screen.findByPlaceholderText('Quick add a task for today...');
+    fireEvent.change(input, { target: { value: 'Retried Auth Task' } });
+    fireEvent.submit(input.closest('form')!);
+
+    await waitFor(() => {
+      expect(postAttempts).toBe(2);
+    });
+    expect(userA.getIdToken).toHaveBeenCalledWith(true);
+    expect(screen.getByText('Retried Auth Task')).toBeTruthy();
   });
 });
 

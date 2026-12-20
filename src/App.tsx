@@ -34,6 +34,20 @@ import { getTodayKey } from './utils/dateUtils';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const MIGRATION_OWNER_KEY = 'repeatly_migration_owner_v1';
+const MIN_TASK_ORDER = -100000;
+const MAX_TASK_ORDER = 100000;
+
+function clampTaskOrder(order: number): number {
+  if (!Number.isFinite(order)) return 0;
+  return Math.max(MIN_TASK_ORDER, Math.min(MAX_TASK_ORDER, Math.trunc(order)));
+}
+
+function createClientId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
 
 interface WorkspaceData {
   user?: {
@@ -107,6 +121,7 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [operationError, setOperationError] = useState<string | null>(null);
+  const [unpersistedTaskIds, setUnpersistedTaskIds] = useState<Set<string>>(() => new Set());
 
   const [activeSection, setActiveSection] = useState<NavSection>('tasks');
   const [selectedTabId, setSelectedTabId] = useState<string>('all');
@@ -166,6 +181,7 @@ export default function App() {
     setTabs(DEFAULT_TABS);
     setThemeSettings(DEFAULT_THEME_SETTINGS);
     setReminderPrefs(DEFAULT_REMINDER_PREFERENCES);
+    setUnpersistedTaskIds(new Set());
     setIsEditorOpen(false);
     setIsTabManagerOpen(false);
     setIsTrashOpen(false);
@@ -262,6 +278,7 @@ export default function App() {
       setTasks(tasksRef.current);
       setTrashTasks(trashTasksRef.current);
       setRecurringRules(recurringRulesRef.current);
+      setUnpersistedTaskIds(new Set());
       if (data.user?.themeSettings) {
         themeSettingsRef.current = data.user.themeSettings;
         setThemeSettings(data.user.themeSettings);
@@ -389,6 +406,10 @@ export default function App() {
           auth.currentUser?.uid === expectedUid
         ) {
           console.error('Failed to refresh workspace after mutation failure:', refreshError);
+          const baseMessage = message.replace(' Your workspace was refreshed.', '');
+          setOperationError(
+            `${baseMessage} Your workspace could not be refreshed—check your connection and try again.`
+          );
         }
       }
     },
@@ -623,35 +644,99 @@ export default function App() {
 
   // Task Handlers (optimistic local + PostgreSQL sync)
   const syncTask = useCallback(
-    (task: Task) => {
+    (task: Task, isNewTask = false) => {
       if (!authUser) return;
+      const syncGeneration = authSessionGenerationRef.current;
+      const syncUid = authUser.uid;
       return runMutation(
         `task:${task.id}`,
-        () => apiFetch('/api/tasks', { method: 'POST', body: JSON.stringify(task) }),
+        async () => {
+          try {
+            const persisted = await apiFetch<Task>('/api/tasks', {
+              method: 'POST',
+              body: JSON.stringify(task),
+            });
+            if (
+              persisted &&
+              authSessionGenerationRef.current === syncGeneration &&
+              auth.currentUser?.uid === syncUid
+            ) {
+              setUnpersistedTaskIds((prev) => {
+                if (!prev.has(task.id)) return prev;
+                const next = new Set(prev);
+                next.delete(task.id);
+                return next;
+              });
+              const nextTasks = tasksRef.current.map((t) =>
+                t.id === persisted.id ? { ...t, createdAt: persisted.createdAt } : t
+              );
+              tasksRef.current = nextTasks;
+              setTasks(nextTasks);
+            }
+            return persisted;
+          } catch (error) {
+            if (
+              isNewTask &&
+              authSessionGenerationRef.current === syncGeneration &&
+              auth.currentUser?.uid === syncUid
+            ) {
+              const filtered = tasksRef.current.filter((t) => t.id !== task.id);
+              tasksRef.current = filtered;
+              setTasks(filtered);
+              setUnpersistedTaskIds((prev) => {
+                if (!prev.has(task.id)) return prev;
+                const next = new Set(prev);
+                next.delete(task.id);
+                return next;
+              });
+            }
+            throw error;
+          }
+        },
         'Task changes could not be saved. Your workspace was refreshed.'
       );
     },
-    [apiFetch, authUser, runMutation]
+    [apiFetch, authUser, runMutation, setTasks]
   );
 
   const handleSaveTask = useCallback(
     (saved: Task) => {
       const exists = tasksRef.current.some((t) => t.id === saved.id);
+      const validTabId = tabsRef.current.some((t) => t.id === saved.tabId)
+        ? saved.tabId
+        : (tabsRef.current[0]?.id ?? saved.tabId);
+      const normalizedOrder = exists
+        ? clampTaskOrder(saved.order)
+        : clampTaskOrder(tasksRef.current.reduce((min, t) => Math.min(min, t.order), 0) - 1);
+      const normalized: Task = {
+        ...saved,
+        tabId: validTabId,
+        order: normalizedOrder,
+      };
       const nextTasks = exists
-        ? tasksRef.current.map((t) => (t.id === saved.id ? saved : t))
-        : [saved, ...tasksRef.current];
+        ? tasksRef.current.map((t) => (t.id === normalized.id ? normalized : t))
+        : [normalized, ...tasksRef.current];
       tasksRef.current = nextTasks;
       setTasks(nextTasks);
-      syncTask(saved);
+      if (!exists && authUser) {
+        setUnpersistedTaskIds((prev) => {
+          const next = new Set(prev);
+          next.add(normalized.id);
+          return next;
+        });
+      }
+      syncTask(normalized, !exists);
     },
-    [setTasks, syncTask]
+    [authUser, setTasks, syncTask]
   );
 
   const handleQuickAddTask = useCallback(
     (title: string, tabId: string, date: string) => {
-      const nextOrder = tasksRef.current.reduce((min, t) => Math.min(min, t.order), 0) - 1;
+      const nextOrder = clampTaskOrder(
+        tasksRef.current.reduce((min, t) => Math.min(min, t.order), 0) - 1
+      );
       const newTask: Task = {
-        id: `task-${Date.now()}`,
+        id: createClientId('task'),
         title,
         date,
         tabId,
@@ -663,9 +748,16 @@ export default function App() {
       const nextTasks = [newTask, ...tasksRef.current];
       tasksRef.current = nextTasks;
       setTasks(nextTasks);
-      syncTask(newTask);
+      if (authUser) {
+        setUnpersistedTaskIds((prev) => {
+          const next = new Set(prev);
+          next.add(newTask.id);
+          return next;
+        });
+      }
+      syncTask(newTask, true);
     },
-    [setTasks, syncTask]
+    [authUser, setTasks, syncTask]
   );
 
   const handleToggleTaskComplete = useCallback(
@@ -1067,6 +1159,11 @@ export default function App() {
     }
   }, [apiFetch, authUser, runMutation, setTasks, setTrashTasks]);
 
+  const tasksForReminders = useMemo(
+    () => tasks.filter((t) => !unpersistedTaskIds.has(t.id)),
+    [tasks, unpersistedTaskIds]
+  );
+
   // Reminder Engine
   const {
     activeAlert,
@@ -1075,7 +1172,7 @@ export default function App() {
     snoozeAlert,
     triggerTestAlert,
   } = useReminderEngine({
-    tasks,
+    tasks: tasksForReminders,
     recurringRules,
     tabs,
     preferences: reminderPrefs,
@@ -1176,7 +1273,7 @@ export default function App() {
       {operationError && (
         <div
           role="alert"
-          className="fixed top-3 left-3 right-3 z-[60] mx-auto flex max-w-2xl items-center justify-between gap-3 rounded-2xl border px-4 py-3 shadow-xl"
+          className="fixed top-3 left-3 right-3 z-[60] mx-auto flex max-w-2xl items-center justify-between gap-3 rounded-2xl border px-4 py-3 shadow-xl animate-toast-in"
           style={{
             backgroundColor: 'var(--bg-surface-elevated)',
             borderColor: 'var(--border-hairline)',
